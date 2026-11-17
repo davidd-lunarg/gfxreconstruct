@@ -25,6 +25,8 @@
 //   0 direct-static   DispatchRays over TLAS A
 //   1 direct-rebuilt  DispatchRays over TLAS B
 //   2 inline          RayQuery against TLAS A through an SRV descriptor
+//   3 direct-same-root-signature  tile 0 with the root signature set a second time between the tile's root
+//                     arguments and its DispatchRays: setting the root signature already set keeps the bindings
 // Fail bits (dxr_scene.hlsl): 1 root constant, 2 root CBV, 4 descriptor table, 8 InstanceID, 16 miss.
 
 #include "dxr_scene.h"
@@ -38,10 +40,14 @@ using namespace gfxrecon::testapp;
 namespace
 {
 
-constexpr uint32_t kTileDirectStatic  = 0;
-constexpr uint32_t kTileDirectRebuilt = 1;
-constexpr uint32_t kTileInline        = 2;
-const char* const  kTileNames[]       = { "direct-static", "direct-rebuilt", "inline" };
+constexpr uint32_t kTileDirectStatic      = 0;
+constexpr uint32_t kTileDirectRebuilt     = 1;
+constexpr uint32_t kTileInline            = 2;
+constexpr uint32_t kTileSameRootSignature = 3;
+constexpr uint32_t kTileCount             = 4;
+const char* const  kTileNames[kTileCount] = {
+     "direct-static", "direct-rebuilt", "inline", "direct-same-root-signature"
+};
 
 } // namespace
 
@@ -50,14 +56,19 @@ class DxrBasicApp : public D3d12TestApp
   protected:
     const char*    Name() const override { return "dxr-basic"; }
     const wchar_t* WindowTitle() const override { return L"GFXR dxr-basic test"; }
-    uint32_t       TileCount() const override { return 3; }
+    uint32_t       TileCount() const override { return kTileCount; }
     const char*    TileName(uint32_t i) const override { return kTileNames[i]; }
 
     void Initialize() override;
     void RecordFrame(uint32_t frame, uint32_t slot) override;
 
   private:
-    void DispatchTile(uint32_t tile, D3D12_GPU_VIRTUAL_ADDRESS tlas, uint32_t expected_instance);
+    // The tile's constants and TLAS bound, then the dispatch; `set_root_signature_again` sets the scene's root
+    // signature once more right before the dispatch.
+    void DispatchTile(uint32_t                  tile,
+                      D3D12_GPU_VIRTUAL_ADDRESS tlas,
+                      uint32_t                  expected_instance,
+                      bool                      set_root_signature_again = false);
 
     DxrScene                    scene_;
     AccelerationStructure       tlas_b_;
@@ -126,6 +137,10 @@ void DxrBasicApp::RecordFrame(uint32_t frame, uint32_t slot)
     {
         DispatchTile(kTileDirectRebuilt, tlas_b_.result->GetGPUVirtualAddress(), kInstanceIdB);
     }
+    if (TileEnabled(kTileSameRootSignature))
+    {
+        DispatchTile(kTileSameRootSignature, scene_.tlas.result->GetGPUVirtualAddress(), kInstanceIdA, true);
+    }
     if (TileEnabled(kTileInline))
     {
         TileConstants constants = { TileX(kTileInline), TileY(kTileInline), kTileSize, kInstanceIdA };
@@ -136,13 +151,20 @@ void DxrBasicApp::RecordFrame(uint32_t frame, uint32_t slot)
     }
 }
 
-void DxrBasicApp::DispatchTile(uint32_t tile, D3D12_GPU_VIRTUAL_ADDRESS tlas, uint32_t expected_instance)
+void DxrBasicApp::DispatchTile(uint32_t                  tile,
+                               D3D12_GPU_VIRTUAL_ADDRESS tlas,
+                               uint32_t                  expected_instance,
+                               bool                      set_root_signature_again)
 {
     ID3D12GraphicsCommandList4* list      = List();
     TileConstants               constants = { TileX(tile), TileY(tile), kTileSize, expected_instance };
     list->SetComputeRoot32BitConstants(0, kTileConstantCount, &constants, 0);
     list->SetComputeRootShaderResourceView(2, tlas);
     list->SetPipelineState1(scene_.state_object.Get());
+    if (set_root_signature_again)
+    {
+        list->SetComputeRootSignature(scene_.global_root_signature.Get());
+    }
     D3D12_DISPATCH_RAYS_DESC desc = scene_.DispatchDesc(kTileSize, kTileSize);
     list->DispatchRays(&desc);
 }

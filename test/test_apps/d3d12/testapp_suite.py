@@ -65,7 +65,10 @@ ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, '..', '..', '..'))
 
 # Tile names in tile order, as each app prints them.
 APPS = {
-    'dxr-basic': ['direct-static', 'direct-rebuilt', 'inline'],
+    'dxr-basic': [
+        'direct-static', 'direct-rebuilt', 'inline',
+        'direct-same-root-signature'
+    ],
     'dxr-indirect': [
         'indirect-cpu', 'indirect-gpu-desc', 'indirect-count',
         'indirect-root-views', 'indirect-ia-views', 'indirect-cross-list'

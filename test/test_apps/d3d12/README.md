@@ -271,7 +271,7 @@ ID 1158: an acceleration structure build needs more memory than the buffer the a
 capture. The tiles pass regardless, except dxr-acceleration-structures on some machines (see "Things to know"); the
 cause is open.
 
-### dxr-basic (3 tiles)
+### dxr-basic (4 tiles)
 
 The shared scene (`common/dxr_scene.*`): one quad in a BLAS, a TLAS over one instance, and a state object whose hit
 group record carries a root constant, a root CBV address and a descriptor-table handle. Fail bits: 1 root constant,
@@ -282,6 +282,7 @@ group record carries a root constant, a root CBV address and a descriptor-table 
 | 0 `direct-static` | DispatchRays over the TLAS built at initialization and restored from the trim's state block | pass | pass | dev |
 | 1 `direct-rebuilt` | DispatchRays over a TLAS rebuilt every frame from an instance desc the CPU rewrites | pass | pass | dev |
 | 2 `inline` | RayQuery (cs_6_5) against the static TLAS through an acceleration structure SRV descriptor | pass | pass | dev |
+| 3 `direct-same-root-signature` | tile 0 with the root signature set a second time between the tile's root arguments and its DispatchRays; setting the root signature already set keeps the bindings | pass | pass | dev |
 
 ### dxr-indirect (6 tiles)
 
