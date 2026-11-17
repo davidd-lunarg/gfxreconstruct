@@ -239,10 +239,10 @@ Recommended replay options for both modes:
 A replay has no CPU-side report: the verdict is the replayed image. Every screenshot is the 512x256 verdict image, a
 tile per 128x128 cell, numbered row-major from the top left (0 to 3 on the top row, 4 to 7 below).
 
-![dxr-command-contexts replayed: tiles 2 to 6 green, slots 0, 1 and 7 gray](images/replay_passing.png)
+![dxr-command-contexts replayed: tiles 2 to 7 green, slots 0 and 1 gray](images/replay_passing.png)
 
-dxr-command-contexts from a default build, replayed: tiles 2 to 6 pass; slots 0 and 1 hold its known-defect tiles,
-which were not built, and slot 7 is past its last tile.
+dxr-command-contexts from a default build, replayed: tiles 2 to 7 pass; slots 0 and 1 hold its known-defect tiles,
+which were not built.
 
 ![dxr-acceleration-structures replayed on WARP: tiles 0 and 4 to 7 black, slots 1 to 3 gray](images/replay_not_run.png)
 
@@ -350,7 +350,7 @@ Under `--validate`, tile 7 draws D3D12 ERROR ID 1195 from GetShaderIdentifier on
 identifier of every export the default root signature covers, including a hit group's component shader, which has
 none. The call returns null and the tile passes, but the error keeps the tile out of the default build.
 
-### dxr-command-contexts (7 tiles)
+### dxr-command-contexts (8 tiles)
 
 The command contexts a DispatchRays or an acceleration structure build can reach the GPU from, each tile dispatching
 the scene's pipeline over a TLAS of the scene's quad. Fail bits as dxr-basic. Render passes have no tile: the render
@@ -365,6 +365,7 @@ pass spec lists Dispatch* among the calls a pass forbids.
 | 4 `enhanced-barriers` | the shader table copied into place and the TLAS rebuilt every frame behind ID3D12GraphicsCommandList7::Barrier only, no legacy ResourceBarrier | pass | pass | dev |
 | 5 `cross-list-build` | the TLAS built on a list submitted ahead of the frame's list in the same ExecuteCommandLists, dispatched over by the frame's list | pass | pass | dev |
 | 6 `reused-list` | a list recorded once at initialization and executed every frame without a reset, into a texture of its own | pass | pass | dev |
+| 7 `after-bundle` | the frame's list binds the scene with constants that expect the other instance, executes a bundle that sets the tile's own, then dispatches; the bindings a bundle sets are the calling list's once it has executed | pass | pass | dev |
 
 ### dxgi-object-order
 

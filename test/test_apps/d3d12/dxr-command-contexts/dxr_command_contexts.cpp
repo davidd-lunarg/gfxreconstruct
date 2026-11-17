@@ -36,6 +36,9 @@
 //                        ExecuteCommandLists, dispatched over by the frame's list
 //   6 reused-list        a command list recorded once at initialization and executed every frame without a reset,
 //                        into a texture of its own
+//   7 after-bundle       the frame's list binds the scene with constants that expect the other instance, executes a
+//                        bundle that sets the tile's own, then dispatches: the bindings a bundle sets are the
+//                        calling list's once it has executed
 // Tiles 0 and 1 are compiled with GFXRECON_TESTAPP_KNOWN_DEFECT_TILES only: Dx12ResourceValueMapper maps the records
 // of the command lists a queue executes and never a bundle's, so their shader tables stay untranslated. Render passes
 // have no tile: the render pass spec lists Dispatch* among the calls a pass forbids.
@@ -60,9 +63,10 @@ constexpr uint32_t kTileCopyQueue         = 3;
 constexpr uint32_t kTileEnhancedBarriers  = 4;
 constexpr uint32_t kTileCrossListBuild    = 5;
 constexpr uint32_t kTileReusedList        = 6;
-constexpr uint32_t kTileCount             = 7;
+constexpr uint32_t kTileAfterBundle       = 7;
+constexpr uint32_t kTileCount             = 8;
 const char* const  kTileNames[kTileCount] = { "bundle-dispatch",   "bundle-indirect",  "compute-queue", "copy-queue",
-                                              "enhanced-barriers", "cross-list-build", "reused-list" };
+                                              "enhanced-barriers", "cross-list-build", "reused-list",   "after-bundle" };
 
 #ifdef GFXRECON_TESTAPP_KNOWN_DEFECT_TILES
 constexpr bool kDefectTiles = true;
@@ -153,6 +157,7 @@ class DxrCommandContextsApp : public D3d12TestApp
     void CreateEnhancedBarriers();
     void CreateCrossListBuild();
     void CreateReusedList();
+    void CreateAfterBundle();
 #ifdef GFXRECON_TESTAPP_KNOWN_DEFECT_TILES
     void CreateBundles();
 #endif
@@ -195,6 +200,9 @@ class DxrCommandContextsApp : public D3d12TestApp
     ComPtr<ID3D12CommandAllocator>     reused_allocator_; // tile 6
     ComPtr<ID3D12GraphicsCommandList4> reused_list_;
     TileTexture                        reused_texture_;
+
+    ComPtr<ID3D12CommandAllocator>     state_bundle_allocator_; // tile 7
+    ComPtr<ID3D12GraphicsCommandList4> state_bundle_;
 
     ComPtr<ID3D12Resource> zeros_; // kTablesBytes of zeros, copied over tile 4's tables after use
 };
@@ -438,6 +446,24 @@ void DxrCommandContextsApp::CreateReusedList()
     Check(reused_list_->Close(), "Close (reused)");
 }
 
+void DxrCommandContextsApp::CreateAfterBundle()
+{
+    // The bundle sets the tile's constants and nothing else. It names the calling list's root signature, so the
+    // list's other bindings stay, and its descriptor heap: WARP removes the device on a bundle that sets a root
+    // signature without one.
+    Check(Device()->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE, IID_PPV_ARGS(&state_bundle_allocator_)),
+          "CreateCommandAllocator (after-bundle)");
+    Check(Device()->CreateCommandList(
+              0, D3D12_COMMAND_LIST_TYPE_BUNDLE, state_bundle_allocator_.Get(), nullptr, IID_PPV_ARGS(&state_bundle_)),
+          "CreateCommandList (after-bundle)");
+    TileConstants         constants = { TileX(kTileAfterBundle), TileY(kTileAfterBundle), kTileSize, kInstanceIdA };
+    ID3D12DescriptorHeap* heaps[]   = { DescriptorHeap() };
+    state_bundle_->SetDescriptorHeaps(1, heaps);
+    state_bundle_->SetComputeRootSignature(scene_.global_root_signature.Get());
+    state_bundle_->SetComputeRoot32BitConstants(0, kTileConstantCount, &constants, 0);
+    Check(state_bundle_->Close(), "Close (after-bundle)");
+}
+
 #ifdef GFXRECON_TESTAPP_KNOWN_DEFECT_TILES
 void DxrCommandContextsApp::CreateBundles()
 {
@@ -508,6 +534,10 @@ void DxrCommandContextsApp::Initialize()
     if (TileEnabled(kTileReusedList))
     {
         CreateReusedList();
+    }
+    if (TileEnabled(kTileAfterBundle))
+    {
+        CreateAfterBundle();
     }
 #ifdef GFXRECON_TESTAPP_KNOWN_DEFECT_TILES
     if (TileEnabled(kTileBundleDispatch) || TileEnabled(kTileBundleIndirect))
@@ -641,6 +671,19 @@ void DxrCommandContextsApp::RecordFrame(uint32_t frame, uint32_t slot)
         SubmitBefore(reused_list_.Get());
         CopyTile(kTileReusedList, reused_texture_);
         ClearTexture(reused_texture_.texture.Get(), reused_texture_.uav);
+    }
+
+    if (TileEnabled(kTileAfterBundle))
+    {
+        // The constants the list sets expect instance B, which no ray hits; the tile passes only with the bundle's.
+        TileConstants stale = { TileX(kTileAfterBundle), TileY(kTileAfterBundle), kTileSize, kInstanceIdB };
+        list->SetComputeRootSignature(scene_.global_root_signature.Get());
+        list->SetComputeRoot32BitConstants(0, kTileConstantCount, &stale, 0);
+        list->SetComputeRootDescriptorTable(1, OutputUav().gpu);
+        list->SetComputeRootShaderResourceView(2, tlas_a);
+        list->ExecuteBundle(state_bundle_.Get());
+        list->SetPipelineState1(scene_.state_object.Get());
+        list->DispatchRays(&desc);
     }
 
 #ifdef GFXRECON_TESTAPP_KNOWN_DEFECT_TILES

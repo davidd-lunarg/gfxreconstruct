@@ -84,7 +84,7 @@ APPS = {
     ],
     'dxr-command-contexts': [
         'bundle-dispatch', 'bundle-indirect', 'compute-queue', 'copy-queue',
-        'enhanced-barriers', 'cross-list-build', 'reused-list'
+        'enhanced-barriers', 'cross-list-build', 'reused-list', 'after-bundle'
     ],
 }
 STEPS = ['native', 'capture', 'replay', 'optimized']
