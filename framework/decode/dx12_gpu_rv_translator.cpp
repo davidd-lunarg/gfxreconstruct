@@ -420,7 +420,9 @@ void Dx12GpuResourceValueTranslator::PreProcessExecuteCommandLists(
 {
     GFXRECON_UNREFERENCED_PARAMETER(needs_mapping);
     GetListInfos(num_command_lists, command_lists_decoder, submit_lists_);
-    PreExecuteCommandLists(static_cast<ID3D12CommandQueue*>(command_queue_object_info->object), submit_lists_);
+    PreExecuteCommandLists(static_cast<ID3D12CommandQueue*>(command_queue_object_info->object),
+                           GetExtraInfo<D3D12CommandQueueInfo>(command_queue_object_info),
+                           submit_lists_);
 }
 
 void Dx12GpuResourceValueTranslator::PostProcessExecuteCommandLists(
@@ -878,8 +880,9 @@ void Dx12GpuResourceValueTranslator::BuildRecordData()
 }
 
 // Write the parts of a submitted recording's table that are not current. The passes of the recording bound this buffer
-// when they were recorded, and they execute after this returns.
-void Dx12GpuResourceValueTranslator::FillTable(Table& table)
+// when they were recorded, and they execute after this returns. previous_use is the recording's earlier execution, if
+// it was submitted before.
+void Dx12GpuResourceValueTranslator::FillTable(Table& table, const FencePoint& previous_use)
 {
     static_assert(sizeof(Range) == kRangeBytes, "Range must match the table layout in dx12_gpu_rv_translator.hlsl.");
 
@@ -892,10 +895,10 @@ void Dx12GpuResourceValueTranslator::FillTable(Table& table)
     }
 
     // A recording submitted again before a reset may still be executing, and that execution reads this table.
-    if (!FencePassed(table.last_use))
+    if (!FencePassed(previous_use))
     {
         ++resubmit_waits_;
-        WaitFence(table.last_use);
+        WaitFence(previous_use);
     }
 
     if (!ranges_current)
@@ -911,6 +914,24 @@ void Dx12GpuResourceValueTranslator::FillTable(Table& table)
         table.record_data_version = record_data_version_;
     }
     ++table_copies_;
+}
+
+void Dx12GpuResourceValueTranslator::FillTables(const std::vector<uint32_t>&   table_ids,
+                                                const std::vector<FencePoint>& previous_uses)
+{
+    if ((ranges_version_ == 0) || (ranges_map_version_ != gpu_va_map_.Version()))
+    {
+        BuildVaRanges();
+    }
+    if ((record_data_version_ == 0) || (record_data_shader_version_ != shader_id_map_.Version()) ||
+        (record_data_heap_version_ != descriptor_map_.Version()) || (record_data_layout_version_ != layout_version_))
+    {
+        BuildRecordData();
+    }
+    for (size_t i = 0; i < table_ids.size(); ++i)
+    {
+        FillTable(tables_[table_ids[i]], previous_uses[i]);
+    }
 }
 
 uint32_t Dx12GpuResourceValueTranslator::AcquireTable()
@@ -2105,42 +2126,61 @@ bool Dx12GpuResourceValueTranslator::TranslateExecuteIndirect(ID3D12GraphicsComm
 }
 
 void Dx12GpuResourceValueTranslator::PreExecuteCommandLists(ID3D12CommandQueue*                       queue,
+                                                            D3D12CommandQueueInfo*                    queue_info,
                                                             const std::vector<D3D12CommandListInfo*>& lists)
 {
-    GFXRECON_UNREFERENCED_PARAMETER(queue);
-
     if (device_ == nullptr)
     {
         return;
     }
     Reclaim();
-    bool any = false;
+
+    // The tables of the submission, each with the earlier execution of its recording.
+    std::vector<uint32_t>   table_ids;
+    std::vector<FencePoint> previous_uses;
     for (auto* l : lists)
     {
-        any = any || ((l != nullptr) && (l->gpu_rv.pass_count > 0));
+        if ((l != nullptr) && (l->gpu_rv.table_id != UINT32_MAX) &&
+            (std::find(table_ids.begin(), table_ids.end(), l->gpu_rv.table_id) == table_ids.end()))
+        {
+            table_ids.push_back(l->gpu_rv.table_id);
+            previous_uses.push_back(tables_[l->gpu_rv.table_id].last_use);
+        }
     }
-    if (!any)
+    if (table_ids.empty())
     {
         return;
     }
 
-    // The tables are written before the application's lists are submitted, and hold the maps as they stand now.
-    if ((ranges_version_ == 0) || (ranges_map_version_ != gpu_va_map_.Version()))
+    // A command list can depend on work that is submitted after it only if a queue Wait holds it back, and replay
+    // tracks those waits. Without one the tables are written now, before the application's lists are submitted.
+    QueueState* state = nullptr;
+    if ((queue_info != nullptr) && !queue_info->pending_events.empty())
     {
-        BuildVaRanges();
+        state = &EnsureQueue(queue);
     }
-    if ((record_data_version_ == 0) || (record_data_shader_version_ != shader_id_map_.Version()) ||
-        (record_data_heap_version_ != descriptor_map_.Version()) || (record_data_layout_version_ != layout_version_))
+    if ((state == nullptr) || (state->fence == nullptr))
     {
-        BuildRecordData();
+        FillTables(table_ids, previous_uses);
+        return;
     }
-    for (auto* l : lists)
-    {
-        if ((l != nullptr) && (l->gpu_rv.table_id != UINT32_MAX))
-        {
-            FillTable(tables_[l->gpu_rv.table_id]);
-        }
-    }
+
+    // The queue waits for a fence that the capture signals later, so the maps are not final for these lists yet. As
+    // the CPU translator does for its mapping, signal a fence when the queue reaches the lists, hold the queue with a
+    // Wait, and add the fill to the queue's pending events. Replay runs it once the waits ahead of it are signaled:
+    // wait for the queue, write the tables, release the queue.
+    const uint64_t reached = ++state->fence_value;
+    const uint64_t release = ++state->fence_value;
+    ID3D12Fence*   fence   = state->fence;
+    queue->Signal(fence, reached);
+    queue->Wait(fence, release);
+    queue_info->pending_events.push_back(QueueSyncEventInfo{
+        false, false, nullptr, 0, [this, queue, fence, reached, release, table_ids, previous_uses]() {
+            WaitFence({ queue, reached });
+            FillTables(table_ids, previous_uses);
+            fence->Signal(release);
+        } });
+    ++deferred_fills_;
 }
 
 void Dx12GpuResourceValueTranslator::PostExecuteCommandLists(ID3D12CommandQueue*                       queue,
@@ -2318,7 +2358,8 @@ void Dx12GpuResourceValueTranslator::Report()
                       pool_bytes_);
     GFXRECON_LOG_INFO("GPU RV translator: Largest GPU VA map: %zu of %u ranges. Largest record data: %" PRIu64
                       " of %u bytes. Tables written at submission: %" PRIu64 " (%" PRIu64
-                      " already current). Waits for a resubmitted command list: %" PRIu64
+                      " already current). Submissions whose tables were written after a pending queue wait: %" PRIu64
+                      ". Waits for a resubmitted command list: %" PRIu64
                       ". Buffers created: %zu tables, %.1f MB in default heaps, %.1f MB in upload and readback heaps.",
                       max_ranges_,
                       kMaxRanges,
@@ -2326,6 +2367,7 @@ void Dx12GpuResourceValueTranslator::Report()
                       kRecordDataBytes,
                       table_copies_,
                       table_copy_skips_,
+                      deferred_fills_,
                       resubmit_waits_,
                       tables_.size(),
                       default_heap_bytes_ / (1024.0 * 1024.0),

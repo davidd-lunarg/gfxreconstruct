@@ -58,10 +58,12 @@ GFXRECON_BEGIN_NAMESPACE(decode)
 //
 // The passes look values up in a table buffer that belongs to the command list recording. A pass binds the buffer's
 // address when it is recorded, and the CPU writes the buffer when the list is submitted, so every execution reads the
-// maps as they stood at that submission. A table has two parts, each rewritten only when it changed: the GPU VA ranges,
-// and the record data that shader records need -- descriptor heaps, shader identifiers and the local root argument
-// layouts of the identifiers. The buffers are CPU-written upload buffers of one fixed size. Table buffers, shadows and
-// statistics slots are recycled once the last execution of the recording that used them completed.
+// maps as they stood at that submission. If the queue is held by a Wait that the capture signals later, the buffer is
+// written once that wait is satisfied instead, because such a list may depend on work that is submitted after it. A
+// table has two parts, each rewritten only when it changed: the GPU VA ranges, and the record data that shader records
+// need -- descriptor heaps, shader identifiers and the local root argument layouts of the identifiers. The buffers are
+// CPU-written upload buffers of one fixed size. Table buffers, shadows and statistics slots are recycled once the last
+// execution of the recording that used them completed.
 class Dx12GpuResourceValueTranslator : public Dx12ResourceValueTranslator
 {
   public:
@@ -161,7 +163,9 @@ class Dx12GpuResourceValueTranslator : public Dx12ResourceValueTranslator
                                   ID3D12Resource**                 shadow_arguments);
 
     // Submit time, around the application's ExecuteCommandLists on `queue`.
-    void PreExecuteCommandLists(ID3D12CommandQueue* queue, const std::vector<D3D12CommandListInfo*>& lists);
+    void PreExecuteCommandLists(ID3D12CommandQueue*                       queue,
+                                D3D12CommandQueueInfo*                    queue_info,
+                                const std::vector<D3D12CommandListInfo*>& lists);
     void PostExecuteCommandLists(ID3D12CommandQueue* queue, const std::vector<D3D12CommandListInfo*>& lists);
     void GetListInfos(UINT                                      num_command_lists,
                       HandlePointerDecoder<ID3D12CommandList*>* command_lists_decoder,
@@ -253,10 +257,12 @@ class Dx12GpuResourceValueTranslator : public Dx12ResourceValueTranslator
     QueueState& EnsureQueue(ID3D12CommandQueue* queue);
     bool        FencePassed(const FencePoint& point);
     // Returns false if the fence had not passed after `milliseconds`.
-    bool     WaitFence(const FencePoint& point, DWORD milliseconds = INFINITE);
-    void     BuildVaRanges();
-    void     BuildRecordData();
-    void     FillTable(Table& table);
+    bool WaitFence(const FencePoint& point, DWORD milliseconds = INFINITE);
+    void BuildVaRanges();
+    void BuildRecordData();
+    void FillTable(Table& table, const FencePoint& previous_use);
+    // Rebuilds the ranges and the record data if a map changed, then writes the tables.
+    void     FillTables(const std::vector<uint32_t>& table_ids, const std::vector<FencePoint>& previous_uses);
     uint32_t AcquireTable();
     uint32_t AcquireShadow(uint64_t size);
     uint32_t AcquireStats();
@@ -387,6 +393,7 @@ class Dx12GpuResourceValueTranslator : public Dx12ResourceValueTranslator
     uint64_t max_record_data_bytes_{ 0 }; ///< The most bytes the record data needed, before the capacity limit.
     uint64_t table_copies_{ 0 };          ///< Tables written at a submission.
     uint64_t table_copy_skips_{ 0 };      ///< Tables that were already current at a submission.
+    uint64_t deferred_fills_{ 0 };        ///< Submissions whose tables were written after a pending queue wait.
     uint64_t resubmit_waits_{ 0 };        ///< Waits for an earlier execution before a table was rewritten.
     uint64_t default_heap_bytes_{ 0 };    ///< Bytes of the buffers created in default heaps.
     uint64_t cpu_heap_bytes_{ 0 };        ///< Bytes of the buffers created in upload and readback heaps.
